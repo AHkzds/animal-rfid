@@ -21,7 +21,7 @@ Vérification faite le 29/11/2026 sur `https://www.i-cad.fr/animal_trouve` :
 - Il contient un jeton CSRF `animal_found[_token]` et un **captcha image** `animal_found[captcha]`.
 - Aucun paramètre GET ne pré-remplit le champ. Ont été testés `?animal_found[id]=…`, `?id=`, `?identifiant=`, `?numero=`, `?puce=` et `?search=`.
 
-Le tag NFC pointe donc vers la page relais. Le menu **Tag NFC → Direct site** du Flipper est déjà prévu pour un futur registre qui accepterait un GET. Pour l'utiliser, renseignez `direct_url_fmt` dans `registry_list[]`. Pour I-CAD, ce mode retombe automatiquement sur le relais.
+Le tag NFC pointe donc toujours vers la page relais.
 
 ---
 
@@ -59,7 +59,7 @@ git push -u origin main
    - Attendez 1 à 2 minutes et rechargez la page. Le message « Your site is live at **https://MON_PSEUDO.github.io/animal-rfid/** » apparaît.
    - Vérifiez que **Enforce HTTPS** est coché. C'est le cas par défaut pour `*.github.io`. HTTPS est indispensable pour `navigator.clipboard`.
 4. Testez dans le navigateur du téléphone :
-   `https://MON_PSEUDO.github.io/animal-rfid/?chip=250269812345678&espece=chat&site=icad`
+   `https://MON_PSEUDO.github.io/animal-rfid/?chip=250269812345678&site=icad`
 
 > Variante sans dossier `docs/` : vous pouvez créer un dépôt qui ne contient que `index.html` à la racine. Choisissez alors la branche `main`, dossier `/ (root)`.
 
@@ -71,7 +71,7 @@ En haut de `flipper_app/animal_rfid.c` :
 #define RELAY_BASE_URL "https://MON_PSEUDO.github.io/animal-rfid/"
 ```
 
-Gardez le `/` final. Le Flipper ajoute `?chip=<15 chiffres>&espece=<chat|chien|furet>&site=icad`.
+Gardez le `/` final. Le Flipper ajoute `?chip=<15 chiffres>&site=icad`.
 
 ## 3. Compiler le `.fap` avec ufbt
 
@@ -110,10 +110,10 @@ Installation :
 
 ## 4. Utilisation
 
-1. Lancez **Animal RFID**. Réglez **Espece** (Chat / Chien / Furet), **Site** (I-CAD) et **Tag NFC** (Relais web).
-2. Sélectionnez **>> Lire la puce <<** (OK). La LED clignote en cyan.
+1. Lancez **Animal RFID**. Le menu ne contient que **Site** (I-CAD), **>> Lire la puce <<** et **>> Signal enregistre <<**.
+2. Sélectionnez **>> Lire la puce <<** (OK). La LED clignote en cyan, et une animation alterne un chat qui balance la tête (« Miaou! ») et un chien qui hoche la tête en haletant (« Wouf! »), pendant que des empreintes défilent en bas de l'écran. L'animation tourne à environ 7 images par seconde, pour rester fluide sans gêner la lecture.
 3. Plaquez le **dos du Flipper** contre la puce : sur le côté gauche du cou, ou entre les épaules. Gardez-le immobile. La portée FDX-B du Flipper ne dépasse pas 1 à 3 cm.
-4. Une fois la puce lue, la LED s'allume en vert et le Flipper vibre. L'écran affiche le numéro à 15 chiffres, et l'émulation NFC démarre (LED magenta).
+4. Une fois la puce lue, la LED s'allume en vert et le Flipper vibre. Deux canons à confettis tirent depuis les coins du bas et une pluie de confettis tombe autour d'un encadré « TROUVE ! » avec le numéro, pendant environ 2,5 secondes (OK pour passer). L'écran de résultat affiche ensuite le numéro à 15 chiffres, et l'émulation NFC est déjà active (LED magenta).
 5. Sur le téléphone (déverrouillé, NFC activé), posez le **haut du dos** du téléphone sur le Flipper. Chrome ouvre la page relais.
 6. Appuyez sur **Copier le numéro et ouvrir I-CAD**. Sur la page I-CAD, collez le numéro dans *Identifiant*, choisissez l'espèce, recopiez le captcha et validez.
 7. Sur le Flipper : **Relire** (bouton droit) lit une autre puce, **Menu** (bouton gauche) ou Retour revient au menu.
@@ -124,14 +124,13 @@ Le menu **>> Signal enregistre <<** ouvre le navigateur de fichiers sur `SD:/lfr
 
 - **Autre** (bouton droit) rouvre le navigateur sur le dernier dossier utilisé.
 - Seuls les fichiers de protocole **FDX-B** donnent un numéro. Un badge EM4100, par exemple, affiche « Puce non animale ».
-- Réglez **Espece** avant de charger le fichier, car l'espèce est transmise dans l'URL du tag.
 
 L'app écrit aussi le tag dans `SD:/apps_data/animal_rfid/relay_tag.nfc`. Vous pouvez donc le ré-émuler plus tard depuis l'app **NFC** native (Saved → relay_tag).
 
 ## Ajouter un registre
 
 - **Flipper** : ajoutez une ligne à `registry_list[]` dans `animal_rfid.c`. Le `code` devient le paramètre `site=`.
-- **Page web** : ajoutez une entrée avec le même `code` dans `REGISTRIES` de `docs/index.html` (nom, URL de la page de recherche, libellés d'espèces).
+- **Page web** : ajoutez une entrée avec le même `code` dans `REGISTRIES` de `docs/index.html` (nom, URL de la page de recherche).
 
 ## Notes techniques
 

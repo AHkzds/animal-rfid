@@ -19,7 +19,6 @@
 #include <gui/gui.h>
 #include <gui/view_dispatcher.h>
 #include <gui/modules/variable_item_list.h>
-#include <gui/modules/popup.h>
 #include <gui/modules/widget.h>
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
@@ -49,43 +48,19 @@
 /* ---------------------------------------------------------------------------
  * Tables de configuration (extensibles)
  * -------------------------------------------------------------------------*/
-typedef struct {
-    const char* label; /* affiche sur le Flipper */
-    const char* code; /* valeur du parametre "espece=" */
-} Species;
-
-static const Species species_list[] = {
-    {"Chat", "chat"},
-    {"Chien", "chien"},
-    {"Furet", "furet"},
-};
-#define SPECIES_COUNT COUNT_OF(species_list)
-
+/* Le tag NFC pointe toujours vers la page relais :
+ *   RELAY_BASE_URL?chip=<15 chiffres>&site=<code>
+ * (I-CAD n'accepte aucun pre-remplissage par l'URL : formulaire POST + captcha) */
 typedef struct {
     const char* label; /* affiche sur le Flipper */
     const char* code; /* valeur du parametre "site=" (lu par la page relais) */
-    /* URL directe pre-remplie (format printf, un seul %s = numero de puce).
-     * NULL si le registre ne supporte pas le pre-remplissage par GET.
-     * I-CAD : verifie le 29/11/2026, le formulaire /animal_trouve est en POST
-     * avec jeton CSRF + captcha image, aucun parametre GET n'est pris en
-     * compte -> on passe obligatoirement par la page relais. */
-    const char* direct_url_fmt;
 } Registry;
 
 static const Registry registry_list[] = {
-    {"I-CAD", "icad", NULL},
-    /* Ajoutez d'autres registres ici, ex :
-     * {"Autre", "autre", "https://exemple.org/recherche?puce=%s"}, */
+    {"I-CAD", "icad"},
+    /* Ajoutez d'autres registres ici (meme code dans docs/index.html) */
 };
 #define REGISTRY_COUNT COUNT_OF(registry_list)
-
-typedef enum {
-    TagModeRelay,
-    TagModeDirect,
-    TagModeCount,
-} TagMode;
-
-static const char* const nfc_mode_labels[TagModeCount] = {"Relais web", "Direct site"};
 
 /* ---------------------------------------------------------------------------
  * Application
@@ -97,9 +72,7 @@ typedef enum {
 } AppView;
 
 typedef enum {
-    MenuIndexSpecies,
     MenuIndexRegistry,
-    MenuIndexNfcMode,
     MenuIndexRead,
     MenuIndexLoadFile,
 } MenuIndex;
@@ -108,6 +81,7 @@ typedef enum {
     EventReadDone = 100,
     EventStartScan,
     EventLoadFile,
+    EventCelebrateDone,
     EventBackToMenu,
 } AppEvent;
 
@@ -115,7 +89,8 @@ typedef struct {
     Gui* gui;
     ViewDispatcher* view_dispatcher;
     VariableItemList* menu;
-    Popup* popup;
+    View* scan_view; /* ecran de lecture anime (chat / chien) */
+    FuriTimer* anim_timer;
     Widget* widget;
     NotificationApp* notifications;
 
@@ -129,15 +104,12 @@ typedef struct {
     NfcListener* listener;
 
     AppView current_view;
-    uint8_t species_index;
     uint8_t registry_index;
-    uint8_t nfc_mode;
 
     char chip[32]; /* 15 chiffres (taille large pour -Wformat-truncation) */
     char url[256];
-    char scan_text[96];
-    bool url_is_direct;
 
+    bool celebrating; /* ecran confettis affiche */
     bool from_file; /* resultat issu d'un fichier .rfid enregistre */
     FuriString* file_path; /* dernier fichier choisi (le navigateur y revient) */
     char file_name[40];
@@ -343,22 +315,13 @@ static void nfc_emulation_stop(AnimalRfidApp* app) {
 }
 
 static void build_url(AnimalRfidApp* app) {
-    const Registry* reg = &registry_list[app->registry_index];
-    const Species* sp = &species_list[app->species_index];
-
-    app->url_is_direct = (app->nfc_mode == TagModeDirect) && (reg->direct_url_fmt != NULL);
-    if(app->url_is_direct) {
-        snprintf(app->url, sizeof(app->url), reg->direct_url_fmt, app->chip);
-    } else {
-        snprintf(
-            app->url,
-            sizeof(app->url),
-            "%s?chip=%s&espece=%s&site=%s",
-            RELAY_BASE_URL,
-            app->chip,
-            sp->code,
-            reg->code);
-    }
+    snprintf(
+        app->url,
+        sizeof(app->url),
+        "%s?chip=%s&site=%s",
+        RELAY_BASE_URL,
+        app->chip,
+        registry_list[app->registry_index].code);
 }
 
 static bool nfc_emulation_start(AnimalRfidApp* app) {
@@ -403,11 +366,310 @@ static void lfrfid_read_stop(AnimalRfidApp* app) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Animation de lecture : un chat qui balance la tete, puis un chien qui
+ * hoche la tete en haletant, en alternance, avec des empreintes qui defilent.
+ * -------------------------------------------------------------------------*/
+typedef struct {
+    uint32_t frame;
+    bool celebrate; /* true = ecran confettis "Trouve !" */
+    char chip[16];
+} ScanModel;
+
+#define ANIM_TICK_MS      140 /* ~7 images / seconde : fluide sans gener la lecture LF */
+#define ANIM_PHASE_FRAMES 18 /* ~2,5 s par animal */
+#define ANIM_DROP_FRAMES  3 /* chute + rebond a l'arrivee de chaque animal */
+#define CONFETTI_FRAMES   18 /* ~2,5 s de confettis avant l'ecran resultat */
+#define CONFETTI_BURST    28 /* confettis de l'explosion */
+#define CONFETTI_RAIN     22 /* confettis qui tombent du haut */
+
+static const int8_t anim_wobble[16] = {0, 1, 2, 3, 3, 2, 1, 0, 0, -1, -2, -3, -3, -2, -1, 0};
+static const int8_t anim_bob[8] = {0, -1, -2, -3, -3, -2, -1, 0};
+
+/* Triangle plein : segments de l'apex vers chaque point de la base */
+static void draw_filled_tri(Canvas* c, int ax, int ay, int bx, int by, int ex, int ey) {
+    int dx = ex - bx, dy = ey - by;
+    int steps = MAX(dx < 0 ? -dx : dx, dy < 0 ? -dy : dy);
+    if(steps == 0) steps = 1;
+    for(int i = 0; i <= steps; i++) {
+        canvas_draw_line(c, ax, ay, bx + dx * i / steps, by + dy * i / steps);
+    }
+}
+
+static void draw_head_base(Canvas* c, int cx, int cy, int r) {
+    canvas_set_color(c, ColorWhite);
+    canvas_draw_disc(c, cx, cy, r);
+    canvas_set_color(c, ColorBlack);
+    canvas_draw_circle(c, cx, cy, r);
+}
+
+static void draw_cat(Canvas* c, int cx, int cy, uint32_t f) {
+    const int r = 13;
+    int tilt = anim_wobble[f % 16]; /* -3..3 : la tete penche */
+    bool twitch = (f % 24) >= 20; /* l'oreille gauche frissonne */
+
+    /* Oreilles pointues (dessinees avant la tete) */
+    draw_filled_tri(
+        c, cx - 9 - (twitch ? 2 : 0), cy - 20 + tilt + (twitch ? 3 : 0), cx - 13, cy - 4, cx - 2, cy - 12);
+    draw_filled_tri(c, cx + 9, cy - 20 - tilt, cx + 13, cy - 4, cx + 2, cy - 12);
+    draw_head_base(c, cx, cy, r);
+
+    /* Yeux en amande avec pupille fendue qui suit le mouvement */
+    bool blink = (f % 30) >= 27;
+    int look = (tilt > 1) ? 1 : ((tilt < -1) ? -1 : 0);
+    for(int side = -1; side <= 1; side += 2) {
+        int ex = cx + side * 5;
+        int ey = cy - 2 + (side < 0 ? tilt : -tilt) / 2;
+        if(blink) {
+            canvas_draw_line(c, ex - 2, ey, ex + 2, ey);
+        } else {
+            canvas_draw_disc(c, ex, ey, 2);
+            canvas_set_color(c, ColorWhite);
+            canvas_draw_line(c, ex + look, ey - 1, ex + look, ey + 1);
+            canvas_set_color(c, ColorBlack);
+        }
+    }
+
+    /* Nez + bouche en "w" */
+    canvas_draw_line(c, cx - 1, cy + 3, cx + 1, cy + 3);
+    canvas_draw_line(c, cx, cy + 4, cx, cy + 5);
+    canvas_draw_line(c, cx, cy + 5, cx - 2, cy + 7);
+    canvas_draw_line(c, cx - 2, cy + 7, cx - 4, cy + 6);
+    canvas_draw_line(c, cx, cy + 5, cx + 2, cy + 7);
+    canvas_draw_line(c, cx + 2, cy + 7, cx + 4, cy + 6);
+
+    /* Moustaches qui fremissent */
+    int w = (f / 2) % 2;
+    canvas_draw_line(c, cx - 7, cy + 3, cx - 19, cy + 1 - w);
+    canvas_draw_line(c, cx - 7, cy + 5, cx - 19, cy + 6 + w);
+    canvas_draw_line(c, cx + 7, cy + 3, cx + 19, cy + 1 - w);
+    canvas_draw_line(c, cx + 7, cy + 5, cx + 19, cy + 6 + w);
+}
+
+static void draw_dog(Canvas* c, int cx, int cy, uint32_t f) {
+    const int r = 13;
+    static const int8_t flap[4] = {0, 2, 4, 2};
+
+    draw_head_base(c, cx, cy, r);
+
+    /* Oreilles tombantes qui battent en opposition */
+    canvas_draw_rbox(c, cx - r - 4, cy - 10 + flap[f % 4], 8, 18, 3);
+    canvas_draw_rbox(c, cx + r - 3, cy - 10 + flap[(f + 2) % 4], 8, 18, 3);
+
+    /* Yeux ronds avec reflet */
+    bool blink = (f % 34) >= 31;
+    for(int side = -1; side <= 1; side += 2) {
+        int ex = cx + side * 5;
+        int ey = cy - 3;
+        if(blink) {
+            canvas_draw_line(c, ex - 2, ey, ex + 2, ey);
+        } else {
+            canvas_draw_disc(c, ex, ey, 2);
+            canvas_set_color(c, ColorWhite);
+            canvas_draw_dot(c, ex - 1, ey - 1);
+            canvas_set_color(c, ColorBlack);
+        }
+    }
+
+    /* Museau + truffe */
+    canvas_draw_rframe(c, cx - 6, cy + 1, 13, 9, 4);
+    canvas_draw_rbox(c, cx - 3, cy + 1, 7, 4, 1);
+    canvas_draw_line(c, cx, cy + 5, cx, cy + 7);
+    canvas_draw_line(c, cx, cy + 7, cx - 3, cy + 8);
+    canvas_draw_line(c, cx, cy + 7, cx + 3, cy + 8);
+
+    /* Langue qui halete */
+    int pant = (f % 2) ? 4 : 1;
+    canvas_set_color(c, ColorWhite);
+    canvas_draw_rbox(c, cx - 2, cy + 8, 5, 4 + pant, 2);
+    canvas_set_color(c, ColorBlack);
+    canvas_draw_rframe(c, cx - 2, cy + 8, 5, 4 + pant, 2);
+    canvas_draw_line(c, cx, cy + 9, cx, cy + 9 + pant);
+}
+
+static void draw_paw(Canvas* c, int x, int y) {
+    canvas_draw_rbox(c, x - 1, y, 4, 3, 1);
+    canvas_draw_dot(c, x - 2, y - 2);
+    canvas_draw_dot(c, x, y - 3);
+    canvas_draw_dot(c, x + 2, y - 3);
+    canvas_draw_dot(c, x + 4, y - 2);
+}
+
+/* Un confetti : petit trait qui tourne sur lui-meme, ou carre 2x2 */
+static void draw_confetto(Canvas* c, int x, int y, int spin, bool square) {
+    if(square) {
+        canvas_draw_box(c, x, y, 2, 2);
+        return;
+    }
+    switch(spin % 4) {
+    case 0:
+        canvas_draw_line(c, x - 1, y, x + 1, y);
+        break;
+    case 1:
+        canvas_draw_line(c, x - 1, y + 1, x + 1, y - 1);
+        break;
+    case 2:
+        canvas_draw_line(c, x, y - 1, x, y + 1);
+        break;
+    default:
+        canvas_draw_line(c, x - 1, y - 1, x + 1, y + 1);
+        break;
+    }
+}
+
+static void draw_celebration(Canvas* canvas, ScanModel* m) {
+    int t = (int)m->frame;
+
+    /* Deux canons a confettis dans les coins du bas, avec gravite */
+    for(int i = 0; i < CONFETTI_BURST; i++) {
+        int side = (i % 2) ? 1 : -1; /* gauche / droite */
+        int n = i / 2;
+        int vx = 1 + (n * 3) % 5; /* 1..5 px / image vers le centre */
+        int vy = -6 - (n * 7) % 6; /* -6..-11 px / image vers le haut */
+        int te = t - (n % 4); /* tirs decales dans le temps */
+        if(te < 0) continue;
+        int x0 = (side < 0) ? 2 : 125;
+        int x = x0 - side * vx * te;
+        int y = 63 + vy * te + te * (te + 1) / 2;
+        if(x < -2 || x > 129 || y > 65 || y < -2) continue;
+        draw_confetto(canvas, x, y, te + i, (i % 5) == 0);
+    }
+
+    /* Pluie continue depuis le haut, qui ondule */
+    for(int i = 0; i < CONFETTI_RAIN; i++) {
+        int x = (i * 29 + 5) % 128 + anim_wobble[(t * 2 + i) % 16];
+        int y = ((i * 11) % 72 + (3 + i % 3) * t) % 72 - 6;
+        draw_confetto(canvas, x, y, t + i * 3, (i % 4) == 1);
+    }
+
+    /* Encadre central (apparait avec un petit "pop") */
+    int grow = (t < 2) ? (2 - t) * 6 : 0;
+    int bx = 16 + grow, by = 17 + grow / 2, bw = 96 - grow * 2, bh = 30 - grow;
+    canvas_set_color(canvas, ColorWhite);
+    canvas_draw_rbox(canvas, bx - 1, by - 1, bw + 2, bh + 2, 4);
+    canvas_set_color(canvas, ColorBlack);
+    canvas_draw_rframe(canvas, bx, by, bw, bh, 4);
+    if(t >= 2) {
+        canvas_draw_rframe(canvas, bx + 2, by + 2, bw - 4, bh - 4, 3);
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, by + 5, AlignCenter, AlignTop, "TROUVE !");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, by + 17, AlignCenter, AlignTop, m->chip);
+    }
+}
+
+static void scan_draw_cb(Canvas* canvas, void* model) {
+    ScanModel* m = model;
+    uint32_t f = m->frame;
+    uint32_t k = f % ANIM_PHASE_FRAMES;
+
+    if(m->celebrate) {
+        canvas_clear(canvas);
+        canvas_set_color(canvas, ColorBlack);
+        draw_celebration(canvas, m);
+        return;
+    }
+    bool is_dog = ((f / ANIM_PHASE_FRAMES) % 2) == 1;
+
+    canvas_clear(canvas);
+    canvas_set_color(canvas, ColorBlack);
+
+    canvas_set_font(canvas, FontSecondary);
+
+    /* Position de la tete : arrivee en chute + rebond, puis mouvement propre */
+    int cx = 64, cy = 33;
+    if(k < ANIM_DROP_FRAMES) {
+        cy -= (int)(ANIM_DROP_FRAMES - k) * 14;
+    } else if(k == ANIM_DROP_FRAMES) {
+        cy += 2; /* ecrasement a l'atterrissage */
+    } else if(is_dog) {
+        cy += anim_bob[f % 8]; /* hochement rapide */
+        cx += anim_wobble[(f * 2) % 16] / 2;
+    } else {
+        cx += anim_wobble[f % 16] * 2; /* balancement lateral */
+        cy += anim_bob[(f / 2) % 8] / 2;
+    }
+
+    if(is_dog) {
+        draw_dog(canvas, cx, cy, f);
+    } else {
+        draw_cat(canvas, cx, cy, f);
+    }
+
+    /* Titre avec points animes, dessine par-dessus (la tete tombe derriere) */
+    char title[32] = "Approchez la puce";
+    for(uint32_t i = 0; i < (f / 2) % 4; i++) strlcat(title, ".", sizeof(title));
+    canvas_set_color(canvas, ColorWhite);
+    canvas_draw_box(canvas, 0, 0, 128, 10);
+    canvas_set_color(canvas, ColorBlack);
+    canvas_draw_str_aligned(canvas, 64, 0, AlignCenter, AlignTop, title);
+
+    /* Bulle "Miaou !" / "Wouf !" au milieu de chaque phase */
+    if(k >= 7 && k < 13) {
+        const char* cry = is_dog ? "Wouf!" : "Miaou!";
+        canvas_draw_str(canvas, cx + 21, cy - 9, cry);
+    }
+
+    /* Empreintes qui defilent en bas */
+    for(int i = 0; i < 10; i++) {
+        int x = (int)((i * 16 + f * 3) % 160) - 16;
+        int y = (i % 2) ? 58 : 61;
+        draw_paw(canvas, x, y);
+    }
+}
+
+static void anim_timer_cb(void* context) {
+    AnimalRfidApp* app = context;
+    bool done = false;
+    with_view_model(
+        app->scan_view,
+        ScanModel * m,
+        {
+            m->frame++;
+            done = m->celebrate && (m->frame == CONFETTI_FRAMES);
+        },
+        true);
+    if(done) view_dispatcher_send_custom_event(app->view_dispatcher, EventCelebrateDone);
+}
+
+/* OK pendant les confettis : passer directement au resultat */
+static bool scan_input_cb(InputEvent* event, void* context) {
+    AnimalRfidApp* app = context;
+    if(app->celebrating && event->key == InputKeyOk && event->type == InputTypeShort) {
+        view_dispatcher_send_custom_event(app->view_dispatcher, EventCelebrateDone);
+        return true;
+    }
+    return false; /* Retour -> navigation (menu) */
+}
+
+static void scan_reset_model(AnimalRfidApp* app, bool celebrate) {
+    with_view_model(
+        app->scan_view,
+        ScanModel * m,
+        {
+            m->frame = 0;
+            m->celebrate = celebrate;
+            strlcpy(m->chip, app->chip, sizeof(m->chip));
+        },
+        true);
+}
+
+static void scan_enter_cb(void* context) {
+    AnimalRfidApp* app = context;
+    furi_timer_start(app->anim_timer, ANIM_TICK_MS);
+}
+
+static void scan_exit_cb(void* context) {
+    AnimalRfidApp* app = context;
+    furi_timer_stop(app->anim_timer);
+}
+
+/* ---------------------------------------------------------------------------
  * Ecrans
  * -------------------------------------------------------------------------*/
 static void show_menu(AnimalRfidApp* app) {
     lfrfid_read_stop(app);
     nfc_emulation_stop(app);
+    app->celebrating = false;
     app->current_view = ViewMenu;
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewMenu);
 }
@@ -416,18 +678,8 @@ static void start_scan(AnimalRfidApp* app) {
     nfc_emulation_stop(app);
     lfrfid_read_stop(app);
 
-    /* Popup garde un pointeur sur le texte : il doit vivre dans app */
-    snprintf(
-        app->scan_text,
-        sizeof(app->scan_text),
-        "%s | %s\nApprochez le dos du\nFlipper de la puce",
-        species_list[app->species_index].label,
-        registry_list[app->registry_index].label);
-
-    popup_reset(app->popup);
-    popup_set_header(app->popup, "Lecture puce...", 64, 4, AlignCenter, AlignTop);
-    popup_set_text(app->popup, app->scan_text, 64, 20, AlignCenter, AlignTop);
-
+    app->celebrating = false;
+    scan_reset_model(app, false);
     app->current_view = ViewScan;
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewScan);
 
@@ -456,22 +708,14 @@ static void show_result(AnimalRfidApp* app) {
     widget_reset(w);
 
     char line[64];
-    if(app->from_file) {
-        snprintf(
-            line,
-            sizeof(line),
-            "%s | %s",
-            species_list[app->species_index].label,
-            app->file_name);
-    } else {
-        snprintf(
-            line,
-            sizeof(line),
-            "%s | %s",
-            species_list[app->species_index].label,
-            registry_list[app->registry_index].label);
-    }
-    widget_add_string_element(w, 64, 0, AlignCenter, AlignTop, FontSecondary, line);
+    widget_add_string_element(
+        w,
+        64,
+        0,
+        AlignCenter,
+        AlignTop,
+        FontSecondary,
+        app->from_file ? app->file_name : registry_list[app->registry_index].label);
 
     /* Comparaison par NOM et non par ID : l'ordre de l'enum des protocoles
      * change selon le firmware (OFW / Momentum / Unleashed / versions), alors
@@ -500,13 +744,7 @@ static void show_result(AnimalRfidApp* app) {
 
         if(nfc_emulation_start(app)) {
             widget_add_string_element(
-                w,
-                64,
-                37,
-                AlignCenter,
-                AlignTop,
-                FontSecondary,
-                app->url_is_direct ? "NFC actif > site direct" : "NFC actif > telephone");
+                w, 64, 37, AlignCenter, AlignTop, FontSecondary, "NFC actif > telephone");
         } else {
             widget_add_string_element(
                 w, 64, 37, AlignCenter, AlignTop, FontSecondary, "Erreur emulation NFC");
@@ -524,8 +762,17 @@ static void show_result(AnimalRfidApp* app) {
     widget_add_button_element(
         w, GuiButtonTypeRight, app->from_file ? "Autre" : "Relire", result_button_cb, app);
 
-    app->current_view = ViewResult;
-    view_dispatcher_switch_to_view(app->view_dispatcher, ViewResult);
+    if(is_fdxb) {
+        /* Puce trouvee : confettis d'abord, puis l'ecran resultat (EventCelebrateDone) */
+        app->celebrating = true;
+        scan_reset_model(app, true);
+        app->current_view = ViewScan;
+        view_dispatcher_switch_to_view(app->view_dispatcher, ViewScan);
+        furi_timer_start(app->anim_timer, ANIM_TICK_MS);
+    } else {
+        app->current_view = ViewResult;
+        view_dispatcher_switch_to_view(app->view_dispatcher, ViewResult);
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -580,22 +827,10 @@ static void load_from_file(AnimalRfidApp* app) {
 /* ---------------------------------------------------------------------------
  * Menu
  * -------------------------------------------------------------------------*/
-static void species_changed(VariableItem* item) {
-    AnimalRfidApp* app = variable_item_get_context(item);
-    app->species_index = variable_item_get_current_value_index(item);
-    variable_item_set_current_value_text(item, species_list[app->species_index].label);
-}
-
 static void registry_changed(VariableItem* item) {
     AnimalRfidApp* app = variable_item_get_context(item);
     app->registry_index = variable_item_get_current_value_index(item);
     variable_item_set_current_value_text(item, registry_list[app->registry_index].label);
-}
-
-static void nfc_mode_changed(VariableItem* item) {
-    AnimalRfidApp* app = variable_item_get_context(item);
-    app->nfc_mode = variable_item_get_current_value_index(item);
-    variable_item_set_current_value_text(item, nfc_mode_labels[app->nfc_mode]);
 }
 
 static void menu_enter_cb(void* context, uint32_t index) {
@@ -622,6 +857,13 @@ static bool custom_event_cb(void* context, uint32_t event) {
         return true;
     case EventLoadFile:
         load_from_file(app);
+        return true;
+    case EventCelebrateDone:
+        if(app->celebrating) {
+            app->celebrating = false;
+            app->current_view = ViewResult;
+            view_dispatcher_switch_to_view(app->view_dispatcher, ViewResult);
+        }
         return true;
     case EventBackToMenu:
         show_menu(app);
@@ -668,17 +910,9 @@ static AnimalRfidApp* app_alloc(void) {
     app->menu = variable_item_list_alloc();
     VariableItem* item;
 
-    item = variable_item_list_add(app->menu, "Espece", SPECIES_COUNT, species_changed, app);
-    variable_item_set_current_value_index(item, app->species_index);
-    variable_item_set_current_value_text(item, species_list[app->species_index].label);
-
     item = variable_item_list_add(app->menu, "Site", REGISTRY_COUNT, registry_changed, app);
     variable_item_set_current_value_index(item, app->registry_index);
     variable_item_set_current_value_text(item, registry_list[app->registry_index].label);
-
-    item = variable_item_list_add(app->menu, "Tag NFC", TagModeCount, nfc_mode_changed, app);
-    variable_item_set_current_value_index(item, app->nfc_mode);
-    variable_item_set_current_value_text(item, nfc_mode_labels[app->nfc_mode]);
 
     variable_item_list_add(app->menu, ">> Lire la puce <<", 0, NULL, app);
     variable_item_list_add(app->menu, ">> Signal enregistre <<", 0, NULL, app);
@@ -687,8 +921,16 @@ static AnimalRfidApp* app_alloc(void) {
     view_dispatcher_add_view(
         app->view_dispatcher, ViewMenu, variable_item_list_get_view(app->menu));
 
-    app->popup = popup_alloc();
-    view_dispatcher_add_view(app->view_dispatcher, ViewScan, popup_get_view(app->popup));
+    /* Ecran de lecture anime */
+    app->scan_view = view_alloc();
+    view_allocate_model(app->scan_view, ViewModelTypeLocking, sizeof(ScanModel));
+    view_set_context(app->scan_view, app);
+    view_set_draw_callback(app->scan_view, scan_draw_cb);
+    view_set_input_callback(app->scan_view, scan_input_cb);
+    view_set_enter_callback(app->scan_view, scan_enter_cb);
+    view_set_exit_callback(app->scan_view, scan_exit_cb);
+    app->anim_timer = furi_timer_alloc(anim_timer_cb, FuriTimerTypePeriodic, app);
+    view_dispatcher_add_view(app->view_dispatcher, ViewScan, app->scan_view);
 
     app->widget = widget_alloc();
     view_dispatcher_add_view(app->view_dispatcher, ViewResult, widget_get_view(app->widget));
@@ -704,7 +946,9 @@ static void app_free(AnimalRfidApp* app) {
     view_dispatcher_remove_view(app->view_dispatcher, ViewScan);
     view_dispatcher_remove_view(app->view_dispatcher, ViewResult);
     variable_item_list_free(app->menu);
-    popup_free(app->popup);
+    furi_timer_stop(app->anim_timer);
+    furi_timer_free(app->anim_timer);
+    view_free(app->scan_view);
     widget_free(app->widget);
     view_dispatcher_free(app->view_dispatcher);
 
