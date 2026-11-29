@@ -12,7 +12,7 @@
  * URL de votre page GitHub Pages (avec le "/" final).
  * Exemple : "https://monpseudo.github.io/animal-rfid/"
  * ==========================================================================*/
-#define RELAY_BASE_URL "https://MON_PSEUDO_GITHUB.github.io/NOM_DU_REPO/"
+#define RELAY_BASE_URL "https://ahkzds.github.io/animal-rfid/"
 
 #include <furi.h>
 #include <furi_hal.h>
