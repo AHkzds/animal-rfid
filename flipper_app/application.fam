@@ -1,0 +1,13 @@
+App(
+    appid="animal_rfid",
+    name="Animal RFID",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="animal_rfid_app",
+    requires=["gui", "notification", "storage", "dialogs"],
+    stack_size=4 * 1024,
+    fap_category="RFID",
+    fap_icon="animal_rfid.png",
+    fap_version="1.0",
+    fap_description="Lit une puce animale FDX-B (ISO 11784/85) et emule un tag NFC NDEF vers une page relais (I-CAD).",
+    fap_author="",
+)
